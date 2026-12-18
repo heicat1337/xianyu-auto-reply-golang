@@ -713,20 +713,28 @@ func (m *Manager) notifyIncoming(ctx context.Context, a Account, v Incoming) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
-	message := fmt.Sprintf("收到闲鱼消息\n账号: %s\n买家: %s\n内容: %s", a.AccountID, firstNonempty(v.SenderName, v.SenderID), v.Text)
+	// 先读完再发送：数据库只有一个连接，发送过程中还需要写入 TG 回复映射。
+	var raws []string
 	for rows.Next() {
 		var raw string
-		if rows.Scan(&raw) != nil {
-			continue
+		if rows.Scan(&raw) == nil {
+			raws = append(raws, raw)
 		}
+	}
+	rows.Close()
+	message := fmt.Sprintf("收到闲鱼消息\n账号: %s\n买家: %s\n内容: %s", a.AccountID, firstNonempty(v.SenderName, v.SenderID), v.Text)
+	for _, raw := range raws {
 		data := map[string]any{}
 		if json.Unmarshal([]byte(raw), &data) != nil {
 			continue
 		}
 		channel := notify.Channel{Type: stringSetting(data, "type", "channel_type"), Config: notify.ParseConfig(data["config"])}
 		sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err = notify.Send(sendCtx, channel, message)
+		if strings.EqualFold(strings.TrimSpace(channel.Type), "telegram") {
+			err = m.sendTelegramNotification(sendCtx, channel.Config, a, v, message)
+		} else {
+			err = notify.Send(sendCtx, channel, message)
+		}
 		cancel()
 		if err != nil {
 			m.log.Warn("message notification failed", "account", a.AccountID, "error", err)

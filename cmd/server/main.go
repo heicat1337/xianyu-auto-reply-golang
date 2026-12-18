@@ -92,6 +92,7 @@ func main() {
 	app.SetChatImageSender(xy.SendImage)
 	app.SetAccountRestarter(xy.Restart)
 	go xy.Run(rootCtx)
+	go xy.RunTelegramBridge(rootCtx)
 	jobs := scheduler.New(db, log)
 	jobs.SetRatingService(ratings)
 	jobs.SetRedelivery(xy.Redeliver)

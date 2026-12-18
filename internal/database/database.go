@@ -88,6 +88,8 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`INSERT OR IGNORE INTO system_settings(key,value,description) VALUES('log.retention_days','7','运行日志文件保留天数')`,
 		`UPDATE scheduled_tasks SET data=json_set(json_remove(COALESCE(data,'{}'),'$.retention_days'),'$.retention_days',10) WHERE task_code='db_backup' AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version=2026120701)`,
 		`UPDATE scheduled_tasks SET interval_seconds=3600,data=json_remove(COALESCE(data,'{}'),'$.retention_days') WHERE task_code='log_retention' AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version=2026120701)`,
+		`CREATE TABLE IF NOT EXISTS tg_reply_links(id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL, tg_chat_id TEXT NOT NULL, tg_message_id INTEGER NOT NULL, owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, chat_id TEXT NOT NULL, buyer_id TEXT NOT NULL, buyer_name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(token_hash,tg_chat_id,tg_message_id))`,
+		`CREATE INDEX IF NOT EXISTS idx_tg_reply_links_created ON tg_reply_links(created_at)`,
 		`INSERT OR IGNORE INTO schema_migrations(version) VALUES(2026120701)`,
 		`CREATE INDEX IF NOT EXISTS idx_events_task_retention ON event_logs(created_at) WHERE kind IN ('scheduled_rate','scheduled_polish','polish','scheduled_redelivery','redelivery','scheduled_red_flower','red_flower','scheduled_login_renew','login_renew','scheduled_api_cookie_renew','api_cookie_renew','listing_monitor_run')`,
 	}

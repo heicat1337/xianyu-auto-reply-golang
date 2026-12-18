@@ -82,7 +82,7 @@ const channelTypes = [
   {
     type: 'telegram',
     label: 'Telegram',
-    desc: 'Telegram机器人',
+    desc: 'Telegram机器人（支持在TG中回复买家）',
     icon: Send,
     placeholder: '{"bot_token": "...", "chat_id": "..."}',
     defaultConfig: {
@@ -443,7 +443,7 @@ export function NotificationChannels() {
       case 'feishu': return '请设置飞书机器人Webhook URL'
       case 'email': return '需要填写SMTP服务器、端口、发送邮箱、密码和接收邮箱'
       case 'wechat': return '请设置企业微信机器人Webhook URL'
-      case 'telegram': return '需要填写Bot Token和Chat ID'
+      case 'telegram': return '需要填写Bot Token和Chat ID；在TG中直接回复消息提醒即可回复买家（不需要可加 "reply_enabled": false 关闭）'
       case 'pushplus': return '需要填写PushPlus的token，topic为群组编码（可选）'
       case 'webhook': return '填写自定义Webhook URL'
       default: return ''
