@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zhinianboke/xianyu-auto-go/internal/notify"
@@ -23,7 +24,7 @@ import (
 // 渠道配置中 "reply_enabled": false 可关闭某个 Bot 的回复监听（例如该 Bot
 // 同时被其他程序以 webhook/getUpdates 方式使用时）。
 
-const tgLinkRetention = 30 * 24 * time.Hour
+const relayLinkRetention = 30 * 24 * time.Hour
 
 type tgBot struct {
 	Token   string
@@ -43,12 +44,7 @@ func tgReplyEnabled(cfg map[string]any) bool {
 	return true
 }
 
-type tgLink struct {
-	OwnerID                               int64
-	AccountID, ChatID, BuyerID, BuyerName string
-}
-
-func (m *Manager) saveTGLink(ctx context.Context, token, chatID string, messageID int64, l tgLink) {
+func (m *Manager) saveTGLink(ctx context.Context, token, chatID string, messageID int64, l relayLink) {
 	if messageID == 0 {
 		return
 	}
@@ -59,8 +55,8 @@ func (m *Manager) saveTGLink(ctx context.Context, token, chatID string, messageI
 	}
 }
 
-func (m *Manager) findTGLink(ctx context.Context, token, chatID string, messageID int64) (tgLink, bool) {
-	var l tgLink
+func (m *Manager) findTGLink(ctx context.Context, token, chatID string, messageID int64) (relayLink, bool) {
+	var l relayLink
 	err := m.db.QueryRowContext(ctx, `SELECT owner_id,account_id,chat_id,buyer_id,COALESCE(buyer_name,'') FROM tg_reply_links WHERE token_hash=? AND tg_chat_id=? AND tg_message_id=?`,
 		tgTokenHash(token), strings.TrimSpace(chatID), messageID).Scan(&l.OwnerID, &l.AccountID, &l.ChatID, &l.BuyerID, &l.BuyerName)
 	return l, err == nil
@@ -71,6 +67,7 @@ func (m *Manager) findTGLink(ctx context.Context, token, chatID string, messageI
 func (m *Manager) sendTelegramNotification(ctx context.Context, cfg map[string]any, a Account, v Incoming, message string) error {
 	token := stringSetting(cfg, "bot_token")
 	chatID := stringSetting(cfg, "chat_id")
+	message += relayImageLines(v)
 	if tgReplyEnabled(cfg) && v.ChatID != "" && v.SenderID != "" {
 		message += "\n\n↩️ 直接回复本消息即可回复买家"
 	}
@@ -79,7 +76,7 @@ func (m *Manager) sendTelegramNotification(ctx context.Context, cfg map[string]a
 		return err
 	}
 	if v.ChatID != "" && v.SenderID != "" {
-		m.saveTGLink(ctx, token, chatID, messageID, tgLink{OwnerID: a.OwnerID, AccountID: a.AccountID, ChatID: v.ChatID, BuyerID: v.SenderID, BuyerName: v.SenderName})
+		m.saveTGLink(ctx, token, chatID, messageID, relayLink{OwnerID: a.OwnerID, AccountID: a.AccountID, ChatID: v.ChatID, BuyerID: v.SenderID, BuyerName: v.SenderName})
 	}
 	return nil
 }
@@ -137,7 +134,7 @@ func (m *Manager) RunTelegramBridge(ctx context.Context) {
 	lastCleanup := time.Time{}
 	for {
 		if time.Since(lastCleanup) > time.Hour {
-			_, _ = m.db.ExecContext(ctx, `DELETE FROM tg_reply_links WHERE created_at < ?`, time.Now().UTC().Add(-tgLinkRetention).Format("2006-01-02 15:04:05"))
+			_, _ = m.db.ExecContext(ctx, `DELETE FROM tg_reply_links WHERE created_at < ?`, time.Now().UTC().Add(-relayLinkRetention).Format("2006-01-02 15:04:05"))
 			lastCleanup = time.Now()
 		}
 		bots, err := m.loadTelegramBots(ctx)
@@ -214,7 +211,55 @@ func (m *Manager) pollTelegram(ctx context.Context, bot tgBot) {
 	}
 }
 
-const tgHelp = "📮 闲鱼消息回复助手\n\n在本聊天中【回复】某条“收到闲鱼消息”提醒（或回复成功提示），输入的文字会发送给对应买家。"
+const tgHelp = "📮 闲鱼消息回复助手\n\n在本聊天中【回复】某条“收到闲鱼消息”提醒（或回复成功提示），发送的文字或图片会转发给对应买家。"
+
+// tgMediaGroups 记住相册（media group）对应的会话：Telegram 相册的每张图是单独
+// 一条消息，只有部分消息带 reply_to_message。
+type tgMediaGroupCache struct {
+	mu    sync.Mutex
+	items map[string]tgMediaGroupEntry
+}
+
+type tgMediaGroupEntry struct {
+	link relayLink
+	at   time.Time
+}
+
+func (c *tgMediaGroupCache) get(id string) (relayLink, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.items[id]
+	if !ok || time.Since(e.at) > 5*time.Minute {
+		return relayLink{}, false
+	}
+	return e.link, true
+}
+
+func (c *tgMediaGroupCache) put(id string, l relayLink) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.items == nil {
+		c.items = map[string]tgMediaGroupEntry{}
+	}
+	for k, e := range c.items {
+		if time.Since(e.at) > 5*time.Minute {
+			delete(c.items, k)
+		}
+	}
+	c.items[id] = tgMediaGroupEntry{link: l, at: time.Now()}
+}
+
+var tgMediaGroups tgMediaGroupCache
+
+func tgImageFileID(msg *notify.TelegramMessage) string {
+	if n := len(msg.Photo); n > 0 {
+		return msg.Photo[n-1].FileID // 最大尺寸
+	}
+	if d := msg.Document; d != nil && strings.HasPrefix(strings.ToLower(d.MimeType), "image/") {
+		return d.FileID
+	}
+	return ""
+}
 
 func (m *Manager) handleTelegramMessage(ctx context.Context, bot tgBot, msg *notify.TelegramMessage) {
 	chatID := strconv.FormatInt(msg.Chat.ID, 10)
@@ -228,32 +273,56 @@ func (m *Manager) handleTelegramMessage(ctx context.Context, bot tgBot, msg *not
 			m.log.Warn("telegram reply failed", "error", err)
 		}
 	}
-	text := strings.TrimSpace(msg.Text)
-	if msg.ReplyToMessage == nil {
+	text := strings.TrimSpace(firstNonempty(msg.Text, msg.Caption))
+	fileID := tgImageFileID(msg)
+	var link relayLink
+	found := false
+	if msg.ReplyToMessage != nil {
+		link, found = m.findTGLink(ctx, bot.Token, chatID, msg.ReplyToMessage.MessageID)
+		if !found {
+			reply("⚠️ 找不到这条消息对应的闲鱼会话（可能是旧提醒或已过期）。")
+			return
+		}
+	} else if msg.MediaGroupID != "" {
+		link, found = tgMediaGroups.get(msg.MediaGroupID)
+	}
+	if !found {
 		if strings.HasPrefix(text, "/") {
 			reply(tgHelp)
-		} else if text != "" || len(msg.Photo) > 0 {
+		} else if text != "" || fileID != "" || msg.Document != nil {
 			reply("⚠️ 请【回复】一条闲鱼消息提醒，才能知道要发给哪位买家。")
 		}
 		return
 	}
-	link, ok := m.findTGLink(ctx, bot.Token, chatID, msg.ReplyToMessage.MessageID)
-	if !ok {
-		reply("⚠️ 找不到这条消息对应的闲鱼会话（可能是旧提醒或已过期）。")
+	if msg.MediaGroupID != "" {
+		tgMediaGroups.put(msg.MediaGroupID, link)
+	}
+	if fileID == "" && msg.Document != nil {
+		reply("⚠️ 只支持转发文字和图片。")
 		return
 	}
-	if text == "" {
-		reply("⚠️ 目前只支持回复文字消息。")
-		return
+	var images []relayImage
+	if fileID != "" {
+		dctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		data, name, err := notify.DownloadTelegramFile(dctx, bot.Token, fileID, relayMaxImageBytes)
+		cancel()
+		if err != nil {
+			reply("❌ 图片下载失败：" + err.Error())
+			return
+		}
+		images = append(images, relayImage{Name: name, Data: data})
 	}
-	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	if _, err := m.SendText(sctx, link.AccountID, link.ChatID, link.BuyerID, text); err != nil {
+	if err := m.relayToXianyu(sctx, link, "telegram", text, images); err != nil {
 		reply("❌ 发送失败：" + err.Error())
 		return
 	}
-	raw, _ := json.Marshal(map[string]any{"cid": link.ChatID, "senderId": "self", "senderName": "我", "text": text, "type": "text", "images": []string{}, "time": time.Now().UnixMilli(), "source": "telegram"})
-	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'outgoing_message',?,?,?)`, link.OwnerID, link.AccountID, text, string(raw))
+	// 用户自己发的那条也可被回复（Telegram 中回复自己的消息很常见）
+	m.saveTGLink(ctx, bot.Token, chatID, msg.MessageID, link)
+	if msg.MediaGroupID != "" && msg.ReplyToMessage == nil {
+		return // 相册只确认一次
+	}
 	confirm := "✅ 已发送给 " + firstNonempty(link.BuyerName, link.BuyerID) + "（继续回复本条可接着聊）"
 	sctx2, cancel2 := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel2()
@@ -264,6 +333,4 @@ func (m *Manager) handleTelegramMessage(ctx context.Context, bot tgBot, msg *not
 	}
 	// 回复确认消息也能继续对同一买家发消息
 	m.saveTGLink(ctx, bot.Token, chatID, confirmID, link)
-	// 用户自己发的那条也可被回复（Telegram 中回复自己的消息很常见）
-	m.saveTGLink(ctx, bot.Token, chatID, msg.MessageID, link)
 }

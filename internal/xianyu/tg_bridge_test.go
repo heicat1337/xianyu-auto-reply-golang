@@ -1,8 +1,13 @@
 package xianyu
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +28,14 @@ type fakeTelegram struct {
 }
 
 func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/file/botTOKEN/") {
+		_, _ = w.Write(testPNG())
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/getFile") {
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"file_path":"photos/p.png","file_size":100}}`))
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	req := map[string]any{}
 	_ = json.Unmarshal(body, &req)
@@ -97,7 +110,7 @@ func TestTelegramReplyBridge(t *testing.T) {
 
 	// 3. reply to the notification -> forwarded to Xianyu
 	m.handleTelegramMessage(ctx, bot, &notify.TelegramMessage{MessageID: 6, Chat: notify.TelegramChat{ID: 42}, Text: "在的，亲", ReplyToMessage: &notify.TelegramMessage{MessageID: 100}})
-	if len(sentPayloads) != 1 || !strings.Contains(string(sentPayloads[0]), "c1") {
+	if len(sentPayloads) != 1 || !strings.Contains(payloadText(sentPayloads[0]), "c1") {
 		t.Fatalf("xianyu message not sent: %q", sentPayloads)
 	}
 	if got := fake.last(); !strings.Contains(got["text"].(string), "已发送给 小王") {
@@ -121,10 +134,60 @@ func TestTelegramReplyBridge(t *testing.T) {
 		t.Fatal("unknown reply target should not be forwarded")
 	}
 
+	// 5b. photo with caption -> uploaded + sent as image, then caption as text
+	var uploads int
+	m.relayUpload = func(_ context.Context, cookie, _, name string, data []byte) (string, error) {
+		uploads++
+		if cookie != "unb=seller" || len(data) == 0 {
+			t.Fatalf("bad upload %q %d", cookie, len(data))
+		}
+		return "https://img.example/x.png", nil
+	}
+	before := len(sentPayloads)
+	m.handleTelegramMessage(ctx, bot, &notify.TelegramMessage{MessageID: 20, Chat: notify.TelegramChat{ID: 42}, Caption: "看图", MediaGroupID: "g1",
+		Photo: []notify.TelegramPhotoSize{{FileID: "small"}, {FileID: "big"}}, ReplyToMessage: &notify.TelegramMessage{MessageID: 100}})
+	if uploads != 1 || len(sentPayloads) != before+2 || !strings.Contains(payloadText(sentPayloads[before]), "img.example") || !strings.Contains(payloadText(sentPayloads[before+1]), "看图") {
+		t.Fatalf("photo relay failed: uploads=%d payloads=%q", uploads, sentPayloads[before:])
+	}
+	// second photo of the same album has no reply_to -> uses media group cache
+	m.handleTelegramMessage(ctx, bot, &notify.TelegramMessage{MessageID: 21, Chat: notify.TelegramChat{ID: 42}, MediaGroupID: "g1", Photo: []notify.TelegramPhotoSize{{FileID: "b2"}}})
+	if uploads != 2 || len(sentPayloads) != before+3 {
+		t.Fatalf("album follow-up not relayed: uploads=%d", uploads)
+	}
+	// non-image document is rejected
+	m.handleTelegramMessage(ctx, bot, &notify.TelegramMessage{MessageID: 22, Chat: notify.TelegramChat{ID: 42}, Document: &notify.TelegramDocument{FileID: "d", MimeType: "application/pdf"}, ReplyToMessage: &notify.TelegramMessage{MessageID: 100}})
+	if len(sentPayloads) != before+3 || !strings.Contains(fake.last()["text"].(string), "只支持") {
+		t.Fatal("document should be rejected")
+	}
+
 	// 6. IM offline -> error is reported back to Telegram
 	delete(m.writers, "a")
 	m.handleTelegramMessage(ctx, bot, &notify.TelegramMessage{MessageID: 9, Chat: notify.TelegramChat{ID: 42}, Text: "hi", ReplyToMessage: &notify.TelegramMessage{MessageID: 100}})
 	if !strings.Contains(fake.last()["text"].(string), "发送失败") {
 		t.Fatalf("expected failure notice, got %v", fake.last())
 	}
+}
+
+func testPNG() []byte {
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 3, 2)))
+	return buf.Bytes()
+}
+
+// payloadText returns the raw IM payload plus its base64-decoded message body.
+func payloadText(p []byte) string {
+	var req struct {
+		Body []map[string]any `json:"body"`
+	}
+	_ = json.Unmarshal(p, &req)
+	out := string(p)
+	if len(req.Body) > 0 {
+		if content, ok := req.Body[0]["content"].(map[string]any); ok {
+			if custom, ok := content["custom"].(map[string]any); ok {
+				raw, _ := base64.StdEncoding.DecodeString(fmt.Sprint(custom["data"]))
+				out += "\n" + string(raw)
+			}
+		}
+	}
+	return out
 }

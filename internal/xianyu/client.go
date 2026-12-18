@@ -75,6 +75,8 @@ type Manager struct {
 	deliveryWait     time.Duration
 	deliveryDataDir  string
 	deliveryRecover  func(context.Context, int64, string)
+	relayUpload      func(ctx context.Context, cookie, proxy, filename string, data []byte) (string, error)
+	discord          *discordHub
 }
 
 type activeWriter struct {
@@ -87,7 +89,7 @@ func NewManager(db *sql.DB, log *slog.Logger, onMessage func(Incoming)) *Manager
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}}
+	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}, discord: newDiscordHub()}
 }
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
@@ -730,9 +732,12 @@ func (m *Manager) notifyIncoming(ctx context.Context, a Account, v Incoming) {
 		}
 		channel := notify.Channel{Type: stringSetting(data, "type", "channel_type"), Config: notify.ParseConfig(data["config"])}
 		sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		if strings.EqualFold(strings.TrimSpace(channel.Type), "telegram") {
+		switch strings.ToLower(strings.TrimSpace(channel.Type)) {
+		case "telegram":
 			err = m.sendTelegramNotification(sendCtx, channel.Config, a, v, message)
-		} else {
+		case "discord":
+			err = m.sendDiscordNotification(sendCtx, channel.Config, a, v, message)
+		default:
 			err = notify.Send(sendCtx, channel, message)
 		}
 		cancel()

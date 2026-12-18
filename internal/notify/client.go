@@ -80,6 +80,8 @@ func Send(ctx context.Context, ch Channel, message string) error {
 		token := text(c, "bot_token")
 		endpoint = "https://api.telegram.org/bot" + token + "/sendMessage"
 		body = map[string]any{"chat_id": text(c, "chat_id"), "text": message}
+	case "discord":
+		return SendDiscordMessage(ctx, text(c, "bot_token"), text(c, "channel_id"), message)
 	case "pushplus":
 		endpoint = strings.TrimRight(first(text(c, "server_url"), "https://www.pushplus.plus"), "/") + "/send"
 		body = map[string]any{"token": text(c, "token"), "title": first(text(c, "title"), "闲鱼自动回复通知"), "content": message, "template": first(text(c, "template"), "txt"), "topic": text(c, "topic")}

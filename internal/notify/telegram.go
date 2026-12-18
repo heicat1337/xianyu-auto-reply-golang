@@ -33,14 +33,30 @@ type TelegramUser struct {
 }
 
 type TelegramMessage struct {
-	MessageID      int64            `json:"message_id"`
-	From           *TelegramUser    `json:"from"`
-	Chat           TelegramChat     `json:"chat"`
-	Date           int64            `json:"date"`
-	Text           string           `json:"text"`
-	Caption        string           `json:"caption"`
-	Photo          []map[string]any `json:"photo"`
-	ReplyToMessage *TelegramMessage `json:"reply_to_message"`
+	MessageID      int64               `json:"message_id"`
+	From           *TelegramUser       `json:"from"`
+	Chat           TelegramChat        `json:"chat"`
+	Date           int64               `json:"date"`
+	Text           string              `json:"text"`
+	Caption        string              `json:"caption"`
+	Photo          []TelegramPhotoSize `json:"photo"`
+	Document       *TelegramDocument   `json:"document"`
+	MediaGroupID   string              `json:"media_group_id"`
+	ReplyToMessage *TelegramMessage    `json:"reply_to_message"`
+}
+
+type TelegramPhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size"`
+}
+
+type TelegramDocument struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
 }
 
 type TelegramUpdate struct {
@@ -115,4 +131,46 @@ func GetTelegramUpdates(ctx context.Context, token string, offset int64, waitSec
 		return nil, err
 	}
 	return updates, nil
+}
+
+// DownloadTelegramFile resolves a file_id via getFile and downloads it (max maxBytes).
+func DownloadTelegramFile(ctx context.Context, token, fileID string, maxBytes int64) ([]byte, string, error) {
+	raw, err := telegramCall(ctx, token, "getFile", map[string]any{"file_id": fileID}, 15*time.Second)
+	if err != nil {
+		return nil, "", err
+	}
+	var file struct {
+		FilePath string `json:"file_path"`
+		FileSize int64  `json:"file_size"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil || file.FilePath == "" {
+		return nil, "", errors.New("Telegram 文件路径为空")
+	}
+	if file.FileSize > maxBytes {
+		return nil, "", fmt.Errorf("文件过大（%d 字节）", file.FileSize)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(TelegramAPIBase, "/")+"/file/bot"+strings.TrimSpace(token)+"/"+file.FilePath, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := proxy.Client(60 * time.Second).Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("下载 Telegram 文件失败 HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", errors.New("文件过大")
+	}
+	name := file.FilePath
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	return data, name, nil
 }
