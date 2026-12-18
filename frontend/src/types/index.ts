@@ -208,7 +208,7 @@ export interface NotificationChannel {
   id: string
   cookie_id?: string
   name: string
-  type: 'dingtalk' | 'feishu' | 'bark' | 'email' | 'webhook' | 'wechat' | 'telegram' | 'pushplus'
+  type: 'dingtalk' | 'feishu' | 'bark' | 'email' | 'webhook' | 'wechat' | 'telegram' | 'discord' | 'pushplus'
   channel_type?: string
   channel_name?: string
   channel_config?: string

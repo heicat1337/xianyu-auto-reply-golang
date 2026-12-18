@@ -75,6 +75,10 @@ type Manager struct {
 	deliveryWait     time.Duration
 	deliveryDataDir  string
 	deliveryRecover  func(context.Context, int64, string)
+	relayUpload      func(ctx context.Context, cookie, proxy, filename string, data []byte) (string, error)
+	discord          *discordHub
+	echoes           *echoRegistry
+	notifyQueue      orderedQueues
 }
 
 type activeWriter struct {
@@ -87,7 +91,7 @@ func NewManager(db *sql.DB, log *slog.Logger, onMessage func(Incoming)) *Manager
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}}
+	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}, discord: newDiscordHub(), echoes: newEchoRegistry()}
 }
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
@@ -452,7 +456,9 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 		m.onMessage(incoming)
 	}
 	if incoming.SenderID != uid {
-		go m.notifyIncoming(context.Background(), a, incoming)
+		m.notifyQueue.run(a.AccountID, func() { m.notifyIncoming(context.Background(), a, incoming) })
+	} else {
+		m.notifyQueue.run(a.AccountID, func() { m.mirrorSelfMessage(context.Background(), a, incoming) })
 	}
 	if incoming.IsSelf {
 		return nil
@@ -515,12 +521,14 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 		return nil
 	}
 	for _, segment := range replySegments(reply.Text) {
+		m.echoes.expectText(a.AccountID, incoming.ChatID, segment, echoSourceAuto)
 		payload, _ := TextMessage(incoming.ChatID, incoming.SenderID, uid, segment)
 		if err := send(payload); err != nil {
 			return err
 		}
 	}
 	if reply.ImageURL != "" {
+		m.echoes.expectImage(a.AccountID, incoming.ChatID, echoSourceAuto)
 		payload, _ := ImageMessage(incoming.ChatID, incoming.SenderID, uid, reply.ImageURL, 0, 0)
 		if err := send(payload); err != nil {
 			return err
@@ -713,20 +721,31 @@ func (m *Manager) notifyIncoming(ctx context.Context, a Account, v Incoming) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
-	message := fmt.Sprintf("收到闲鱼消息\n账号: %s\n买家: %s\n内容: %s", a.AccountID, firstNonempty(v.SenderName, v.SenderID), v.Text)
+	// 先读完再发送：数据库只有一个连接，发送过程中还需要写入 TG 回复映射。
+	var raws []string
 	for rows.Next() {
 		var raw string
-		if rows.Scan(&raw) != nil {
-			continue
+		if rows.Scan(&raw) == nil {
+			raws = append(raws, raw)
 		}
+	}
+	rows.Close()
+	message := fmt.Sprintf("收到闲鱼消息\n账号: %s\n买家: %s\n内容: %s", a.AccountID, firstNonempty(v.SenderName, v.SenderID), v.Text)
+	for _, raw := range raws {
 		data := map[string]any{}
 		if json.Unmarshal([]byte(raw), &data) != nil {
 			continue
 		}
 		channel := notify.Channel{Type: stringSetting(data, "type", "channel_type"), Config: notify.ParseConfig(data["config"])}
 		sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err = notify.Send(sendCtx, channel, message)
+		switch strings.ToLower(strings.TrimSpace(channel.Type)) {
+		case "telegram":
+			err = m.sendTelegramNotification(sendCtx, channel.Config, a, v, message)
+		case "discord":
+			err = m.sendDiscordNotification(sendCtx, channel.Config, a, v, message)
+		default:
+			err = notify.Send(sendCtx, channel, message)
+		}
 		cancel()
 		if err != nil {
 			m.log.Warn("message notification failed", "account", a.AccountID, "error", err)
