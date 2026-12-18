@@ -455,7 +455,7 @@ export function NotificationChannels() {
       case 'email': return '需要填写SMTP服务器、端口、发送邮箱、密码和接收邮箱'
       case 'wechat': return '请设置企业微信机器人Webhook URL'
       case 'telegram': return '需要填写Bot Token和Chat ID；在TG中直接回复消息提醒即可回复买家（不需要可加 "reply_enabled": false 关闭）'
-      case 'discord': return '需要填写Bot Token和频道ID（推荐论坛频道），并在Developer Portal开启MESSAGE CONTENT INTENT；在帖子里发消息即可回复买家'
+      case 'discord': return '需要填写Bot Token和频道ID（推荐论坛频道），并在Developer Portal开启MESSAGE CONTENT INTENT；在帖子里发消息即可回复买家；网页/手机上的回复也会同步到帖子（"sync_self": false 关闭）'
       case 'pushplus': return '需要填写PushPlus的token，topic为群组编码（可选）'
       case 'webhook': return '填写自定义Webhook URL'
       default: return ''

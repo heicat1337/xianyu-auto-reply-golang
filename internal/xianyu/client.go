@@ -77,6 +77,8 @@ type Manager struct {
 	deliveryRecover  func(context.Context, int64, string)
 	relayUpload      func(ctx context.Context, cookie, proxy, filename string, data []byte) (string, error)
 	discord          *discordHub
+	echoes           *echoRegistry
+	notifyQueue      orderedQueues
 }
 
 type activeWriter struct {
@@ -89,7 +91,7 @@ func NewManager(db *sql.DB, log *slog.Logger, onMessage func(Incoming)) *Manager
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}, discord: newDiscordHub()}
+	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}, discord: newDiscordHub(), echoes: newEchoRegistry()}
 }
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
@@ -454,7 +456,9 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 		m.onMessage(incoming)
 	}
 	if incoming.SenderID != uid {
-		go m.notifyIncoming(context.Background(), a, incoming)
+		m.notifyQueue.run(a.AccountID, func() { m.notifyIncoming(context.Background(), a, incoming) })
+	} else {
+		m.notifyQueue.run(a.AccountID, func() { m.mirrorSelfMessage(context.Background(), a, incoming) })
 	}
 	if incoming.IsSelf {
 		return nil
@@ -517,12 +521,14 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 		return nil
 	}
 	for _, segment := range replySegments(reply.Text) {
+		m.echoes.expectText(a.AccountID, incoming.ChatID, segment, echoSourceAuto)
 		payload, _ := TextMessage(incoming.ChatID, incoming.SenderID, uid, segment)
 		if err := send(payload); err != nil {
 			return err
 		}
 	}
 	if reply.ImageURL != "" {
+		m.echoes.expectImage(a.AccountID, incoming.ChatID, echoSourceAuto)
 		payload, _ := ImageMessage(incoming.ChatID, incoming.SenderID, uid, reply.ImageURL, 0, 0)
 		if err := send(payload); err != nil {
 			return err

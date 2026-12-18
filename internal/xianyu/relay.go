@@ -29,7 +29,7 @@ type relayImage struct {
 const relayMaxImageBytes = 10 << 20
 
 // uploadAndSendImage 上传图片到闲鱼并发送到会话，返回图片地址。
-func (m *Manager) uploadAndSendImage(ctx context.Context, l relayLink, img relayImage) (string, error) {
+func (m *Manager) uploadAndSendImage(ctx context.Context, l relayLink, source string, img relayImage) (string, error) {
 	if len(img.Data) == 0 {
 		return "", errors.New("图片为空")
 	}
@@ -65,6 +65,7 @@ func (m *Manager) uploadAndSendImage(ctx context.Context, l relayLink, img relay
 	if err != nil {
 		return "", fmt.Errorf("图片上传失败: %w", err)
 	}
+	m.echoes.expectImage(l.AccountID, l.ChatID, source)
 	if _, err := m.SendImage(ctx, l.AccountID, l.ChatID, l.BuyerID, imageURL, width, height); err != nil {
 		return "", err
 	}
@@ -78,13 +79,14 @@ func (m *Manager) relayToXianyu(ctx context.Context, l relayLink, source, text s
 		return errors.New("没有可发送的内容（只支持文字和图片）")
 	}
 	for _, img := range images {
-		imageURL, err := m.uploadAndSendImage(ctx, l, img)
+		imageURL, err := m.uploadAndSendImage(ctx, l, source, img)
 		if err != nil {
 			return err
 		}
 		m.logRelayOutgoing(ctx, l, source, "[图片]", "image", []string{imageURL})
 	}
 	if text != "" {
+		m.echoes.expectText(l.AccountID, l.ChatID, text, source)
 		if _, err := m.SendText(ctx, l.AccountID, l.ChatID, l.BuyerID, text); err != nil {
 			return err
 		}
@@ -98,7 +100,7 @@ func (m *Manager) logRelayOutgoing(ctx context.Context, l relayLink, source, tex
 	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'outgoing_message',?,?,?)`, l.OwnerID, l.AccountID, text, string(raw))
 }
 
-// relayNotificationText 生成发往外部 IM 的提醒正文（附带买家发来的图片地址）。
+// relayImageLines 把买家发来的图片地址拼成附加行。
 func relayImageLines(v Incoming) string {
 	var b strings.Builder
 	for _, u := range v.Images {
